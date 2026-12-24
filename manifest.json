@@ -1,11 +1,10 @@
 {
   "manifest_version": 3,
   "name": "NoteJump",
-  "version": "0.1.0",
-  "description": "Timestamped notes for YouTube tutorials.",
-  "permissions": ["sidePanel", "storage", "scripting"],
+  "version": "0.2.0",
+  "permissions": ["sidePanel", "scripting"],
   "host_permissions": ["https://www.youtube.com/*"],
   "background": { "service_worker": "background.js" },
   "side_panel": { "default_path": "panel.html" },
-  "action": { "default_title": "Open NoteJump" }
+  "action": {}
 }

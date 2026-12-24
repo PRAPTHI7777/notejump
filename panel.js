@@ -1,85 +1,55 @@
 const $ = id => document.getElementById(id);
-let video = null; // { id, title, tabId }
-let notes = [];
+const say = msg => { $("status").textContent = msg; };
+let file = null;    // the chosen Word file
+let started = null; // video time when typing began
 
-const clock = s => [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
-  .map(n => String(n).padStart(2, "0")).join(":");
-
-async function currentVideo() {
+async function videoTime() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.url?.startsWith("https://www.youtube.com/watch")) return null;
-  const id = new URL(tab.url).searchParams.get("v");
-  return id && { id, tabId: tab.id, title: (tab.title || id).replace(/ - YouTube$/, "") };
-}
-
-// Runs code inside the YouTube page
-async function inPage(tabId, func, args = []) {
-  const [r] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+  const [r] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => Math.floor(document.querySelector("video")?.currentTime || 0)
+  });
   return r.result;
 }
 
-async function load() {
-  const v = await currentVideo();
-  const saved = v ? (await chrome.storage.local.get(v.id))[v.id] : null;
-  video = v;
-  notes = saved || [];
-  render();
-}
+$("note").oninput = () => {
+  if (!$("note").value) started = null;
+  else if (!started) started = videoTime().catch(() => null);
+};
 
-function render() {
-  $("title").textContent = video ? video.title : "Open a YouTube video";
-  $("list").replaceChildren(...notes.map((n, i) => {
-    const li = document.createElement("li");
-    const jump = document.createElement("button");
-    jump.className = "time";
-    jump.textContent = clock(n.t);
-    jump.onclick = () => inPage(video.tabId, t => { document.querySelector("video").currentTime = t; }, [n.t]);
-    const text = document.createElement("span");
-    text.textContent = n.text;
-    const del = document.createElement("button");
-    del.textContent = "Delete";
-    del.onclick = async () => { notes.splice(i, 1); await save(); };
-    li.append(jump, text, del);
-    return li;
-  }));
-}
+$("pick").onclick = async () => {
+  try {
+    [file] = await showOpenFilePicker({ types: [{ description: "Word document",
+      accept: { "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"] } }] });
+    say(`Saving to ${file.name}`);
+  } catch (e) {
+    if (e.name !== "AbortError") say(e.message);
+  }
+};
 
-async function save() {
-  await chrome.storage.local.set({ [video.id]: notes });
-  render();
-}
-
-async function add() {
-  const text = $("note").value.trim();
-  if (!text) return;
-  await load(); // make sure we are on the video that is showing now
-  if (!video) { $("status").textContent = "Open a YouTube video to add a note."; return; }
-  const t = await inPage(video.tabId, () => Math.floor(document.querySelector("video")?.currentTime || 0));
-  notes.push({ t, text });
-  notes.sort((a, b) => a.t - b.t);
-  await save();
-  $("note").value = "";
-  $("status").textContent = "";
-}
-
-function download(ext) {
-  if (!video || !notes.length) { $("status").textContent = "Add a note first."; return; }
-  const link = t => `https://youtu.be/${video.id}?t=${t}`;
-  const lines = notes.map(n => ext === "md"
-    ? `- [${clock(n.t)}](${link(n.t)}) ${n.text.replace(/\n/g, "\n  ")}`
-    : `[${clock(n.t)}] ${n.text}`);
-  const head = ext === "md" ? `# ${video.title}` : video.title;
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([`${head}\n\n${lines.join("\n")}\n`], { type: "text/plain" }));
-  a.download = `${video.title.replace(/[\\/:*?"<>|]/g, "").slice(0, 60) || video.id}.${ext}`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-}
-
-$("add").onclick = add;
-$("note").onkeydown = e => { if (e.key === "Enter" && e.ctrlKey) add(); };
-$("txt").onclick = () => download("txt");
-$("md").onclick = () => download("md");
-chrome.tabs.onActivated.addListener(load);
-chrome.tabs.onUpdated.addListener((_, change, tab) => { if (tab.active && (change.url || change.title)) load(); });
-load();
+$("save").onclick = async () => {
+  const text = $("note").value;
+  if (!text.trim()) return;
+  if (!file) return say("Choose a Word file first.");
+  $("save").disabled = true;
+  try {
+    if (await file.requestPermission({ mode: "readwrite" }) !== "granted") throw new Error("Permission denied");
+    const s = await started;
+    const stamp = s === null ? "no video" : [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
+      .map(n => String(n).padStart(2, "0")).join(":");
+    const zip = await JSZip.loadAsync(await file.getFile());
+    const xml = await zip.file("word/document.xml").async("string");
+    zip.file("word/document.xml", addParagraphs(xml, `[${stamp}] ${text}`.split("\n")));
+    const out = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
+    const writer = await file.createWritable();
+    await writer.write(out);
+    await writer.close();
+    $("note").value = $("note").value.slice(text.length);
+    started = null;
+    say(`Saved to ${file.name}`);
+  } catch (e) {
+    say(`Not saved: ${e.message}. Close the file in Word and try again.`);
+  }
+  $("save").disabled = false;
+};
