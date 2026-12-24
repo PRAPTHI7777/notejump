@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NoteJump",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "permissions": ["sidePanel", "scripting"],
   "host_permissions": ["https://www.youtube.com/*"],
   "background": { "service_worker": "background.js" },
