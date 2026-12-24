@@ -9,8 +9,8 @@ const escXml = s => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
 const paragraphsXml = lines => lines.map(l =>
   `<w:p><w:r><w:t xml:space="preserve">${escXml(l)}</w:t></w:r></w:p>`).join("");
 
-// Snapshot image (JPEG data URL from panel.js) as an inline drawing,
-// scaled to fit the page content width, aspect preserved.
+// Attached image (snapshot or pasted, JPEG data URL from panel.js) as
+// an inline drawing, scaled to fit page content width, aspect kept.
 function imageParagraphXml(image, rid, xml) {
   const sect = /<w:sectPr[\s>][\s\S]*?<\/w:sectPr>/.exec(xml)?.[0] || "";
   const twips = (tag, attr, dflt) =>
@@ -21,18 +21,20 @@ function imageParagraphXml(image, rid, xml) {
   const cx = Math.min(maxCx, Math.round(image.width * 9525)); // px @96dpi -> EMU
   const cy = Math.max(1, Math.round(cx * image.height / image.width));
   return `<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
-    `<wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${image.docPr}" name="NoteJump snapshot"/>` +
+    `<wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${image.docPr}" name="NoteJump image"/>` +
     `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
     `<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
     `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
-    `<pic:nvPicPr><pic:cNvPr id="0" name="snapshot.jpg"/><pic:cNvPicPr/></pic:nvPicPr>` +
+    `<pic:nvPicPr><pic:cNvPr id="0" name="image.jpg"/><pic:cNvPicPr/></pic:nvPicPr>` +
     `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
     `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
     `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>` +
     `</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
 }
+// Images in attach order; e.image is the pre-0.4.3 single-image queue shape.
+const entryImages = e => e.images?.length ? e.images : (e.image ? [e.image] : []);
 const entryXml = (e, xml) => paragraphsXml(e.lines) +
-  (e.image ? imageParagraphXml(e.image, e.image.rid, xml) : "");
+  entryImages(e).map(img => imageParagraphXml(img, img.rid, xml)).join("");
 
 // Append before the body's final sectPr (page settings must stay last).
 function appendPosition(xml) {
@@ -167,11 +169,10 @@ async function captureAnchor(file) {
   } catch { return null; } // unreadable/stale: append, or use marker
 }
 
-
 // Embed entry images into the package: word/media files, document rels,
 // [Content_Types] default for jpg, and drawing namespaces on the root.
 async function embedImages(zip, xml, entries) {
-  const images = entries.filter(e => e.image);
+  const images = entries.flatMap(entryImages);
   if (!images.length) return xml;
   const relsPart = zip.file("word/_rels/document.xml.rels");
   let rels = relsPart ? await relsPart.async("string")
@@ -180,14 +181,14 @@ async function embedImages(zip, xml, entries) {
   let nextId = 1 + Math.max(0, ...[...rels.matchAll(/Id="rId(\d+)"/g)].map(m => +m[1]));
   const used = new Set(Object.keys(zip.files));
   let n = 1;
-  for (const e of images) {
+  for (const image of images) {
     while (used.has(`word/media/image${n}.jpg`)) n++;
     const name = `word/media/image${n}.jpg`; used.add(name);
-    const base64 = e.image.dataUrl.split(",")[1];
-    if (!base64) throw new Error("Snapshot image is damaged");
+    const base64 = image.dataUrl.split(",")[1];
+    if (!base64) throw new Error("Attached image is damaged");
     zip.file(name, base64, { base64: true });
-    e.image.rid = `rId${nextId}`;
-    e.image.docPr = nextId;
+    image.rid = `rId${nextId}`;
+    image.docPr = nextId;
     rels = rels.replace("</Relationships>",
       `<Relationship Id="rId${nextId++}" ` +
       'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" ' +
@@ -210,8 +211,8 @@ async function embedImages(zip, xml, entries) {
   });
 }
 
-function namedError(name, message, cause) {
-  const e = new Error(message); e.name = name; e.cause = cause; return e;
+function namedError(name, message) {
+  const e = new Error(message); e.name = name; return e;
 }
 
 // One write through the picked handle. Word open = locked write fails.
@@ -221,18 +222,14 @@ async function saveNoteToFile(file, lines, opts = {}) {
   const tries = opts.tries ?? 3;
   let staleRetried = false;
   for (let i = 0; ; i++) {
-    let stage = "checking file permission";
+    // Callers hold file permission already (save click requests it in
+    // the gesture; queue poll checks queryPermission), so no request
+    // here: without a gesture Chrome may refuse the prompt.
+    let stage = "reading the Word file";
     try {
-      // Callers that already hold permission (save click, queue poll)
-      // pass permissionGranted; requesting here without a user gesture
-      // can be refused by Chrome even for a previously chosen file.
-      if (!opts.permissionGranted &&
-          await file.requestPermission({ mode: "readwrite" }) !== "granted")
-        throw new Error("Permission denied for the Word file");
-      stage = "reading the Word file";
       const { zip, xml: rawXml } = await readDocument(file);
       const entries = opts.entries?.length ? opts.entries
-        : [{ lines, anchor: null, image: opts.image || null }];
+        : [{ lines, anchor: null, images: opts.images || [] }];
       stage = "adding the note to the document";
       const xml = await embedImages(zip, rawXml, entries);
       const placed = insertQueuedParagraphs(xml, entries);
@@ -248,12 +245,12 @@ async function saveNoteToFile(file, lines, opts = {}) {
         if (!staleRetried) { staleRetried = true; await sleep(300); continue; }
         throw namedError("StaleHandleError",
           "Word replaced the file, so the old file link stopped working. " +
-          "Reselect the same file and your note will save.", e);
+          "Reselect the same file and your note will save.");
       }
       if (!LOCK_ERRORS.includes(e?.name)) { e.stage = stage; throw e; }
       if (i >= tries - 1) throw namedError("FileLockedError",
         "That file is open in Word, so it can't be saved yet. Your note " +
-        "is queued and will merge automatically once you close it there.", e);
+        "is queued and will merge automatically once you close it there.");
       opts.onWait?.();
       await sleep([400, 800][Math.min(i, 1)]);
     }
@@ -262,22 +259,19 @@ async function saveNoteToFile(file, lines, opts = {}) {
 
 // Durable queue (stored by panel.js in IndexedDB). Entries leave only
 // after a successful write, so reopening loses/duplicates nothing.
-const makeQueueEntry = (name, lines, anchor, image) =>
-  ({ name, lines, anchor: anchor || null, image: image || null });
-
 async function flushQueueEntries(queue, name, save, onFlushed) {
   const batch = queue.filter(e => e.name === name);
-  if (!batch.length) return { queue, flushed: [], locked: false, stale: false };
+  if (!batch.length) return { queue, flushed: [], stale: false };
   let placement;
   try {
-    placement = await save(name, batch.flatMap(e => e.lines), batch);
+    placement = await save(batch);
   } catch (e) {
-    if (e.name === "FileLockedError") return { queue, flushed: [], locked: true, stale: false };
-    if (e.name === "StaleHandleError") return { queue, flushed: [], locked: false, stale: true };
+    if (e.name === "FileLockedError") return { queue, flushed: [], stale: false };
+    if (e.name === "StaleHandleError") return { queue, flushed: [], stale: true };
     throw e;
   }
   const remaining = queue.filter(e => !batch.includes(e));
-  await onFlushed?.(remaining);
-  return { queue: remaining, locked: false, stale: false,
-           flushed: [{ name, count: batch.length, placement }] };
+  await onFlushed(remaining);
+  return { queue: remaining, stale: false,
+           flushed: [{ count: batch.length, placement }] };
 }

@@ -5,34 +5,30 @@ let started = null;     // video time when typing began
 let queue = [];         // notes waiting for Word to close (durable)
 let flushing = false;
 let needReselect = false; // Word replaced the file; handle is stale
-let snapshot = null;      // {dataUrl,width,height} for the next saved note
+let attachments = [];     // [{dataUrl,width,height,kind}] for the next saved note
+let pasteChain = Promise.resolve(); // keeps pasted images in paste order
 
 // IndexedDB: file handle + queue survive panel close/reopen.
-function idb() {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open("notejump", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("kv");
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-}
-async function kvGet(key) {
-  const db = await idb();
-  return new Promise(res => {
-    const q = db.transaction("kv").objectStore("kv").get(key);
-    q.onsuccess = () => res(q.result ?? null);
-    q.onerror = () => res(null);
-  });
-}
-async function kvSet(key, value) {
+let dbP;
+const idb = () => dbP ??= new Promise((res, rej) => {
+  const r = indexedDB.open("notejump", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("kv");
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function kv(key, value) { // no value = get, value = put
   const db = await idb();
   return new Promise((res, rej) => {
-    const tx = db.transaction("kv", "readwrite");
-    tx.objectStore("kv").put(value, key);
-    tx.oncomplete = () => res();
+    const tx = db.transaction("kv", value === undefined ? "readonly" : "readwrite");
+    const q = value === undefined ? tx.objectStore("kv").get(key)
+                                  : tx.objectStore("kv").put(value, key);
     tx.onerror = () => rej(tx.error);
+    if (value === undefined) q.onsuccess = () => res(q.result ?? null);
+    else tx.oncomplete = () => res(); // durable before input clears
   });
 }
+const kvGet = key => kv(key).catch(() => null);
+const kvSet = (key, value) => kv(key, value);
 const persistQueue = () => kvSet("queue", queue);
 const queueReady = kvGet("queue").then(q => { queue = q || []; }).catch(() => {});
 
@@ -50,14 +46,10 @@ $("note").oninput = () => {
   else if (!started) started = videoTime().catch(() => null);
 };
 
-
-// Snapshot: the user drags a rectangle on the page; only that region
-// is captured. pickRegion runs inside the page (injected), so it must
-// stay self-contained. It removes its overlay and waits two frames
-// before resolving, so the overlay is never in the screenshot.
-// activeTab + scripting cover the tab the panel was opened from; no
-// broad host access needed. The side panel is outside the page
-// viewport, so coordinates map straight onto captureVisibleTab.
+// Snapshot: user drags a rectangle on the page; only that region is
+// captured. pickRegion is injected into the page, so it must stay
+// self-contained; it removes its overlay and waits two frames before
+// resolving so the overlay is never in the screenshot.
 function pickRegion() {
   return new Promise(resolve => {
     const video = document.querySelector("video");
@@ -128,6 +120,25 @@ function cropToPixels(rect, imgW, imgH) {
     sh: Math.max(1, Math.min(imgH - sy, Math.round(rect.h * imgH / rect.viewH))) };
 }
 
+const loadImage = src => new Promise((res, rej) => {
+  const img = new Image();
+  img.onload = () => res(img); img.onerror = rej; img.src = src;
+});
+// Any image source -> attachment: capped at 1280px wide, JPEG, flattened
+// onto white so PNG transparency doesn't turn black.
+function imageAttachment(img, sx, sy, sw, sh, kind) {
+  const scale = Math.min(1, 1280 / sw);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(sw * scale));
+  canvas.height = Math.max(1, Math.round(sh * scale));
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return { dataUrl: canvas.toDataURL("image/jpeg", 0.85),
+           width: canvas.width, height: canvas.height, kind };
+}
+
 async function captureSnapshot() {
   let stage = "finding the active tab";
   try {
@@ -145,30 +156,41 @@ async function captureSnapshot() {
     const shot = await chrome.tabs.captureVisibleTab(tab.windowId,
       { format: "jpeg", quality: 92 });
     stage = "cropping the snapshot";
-    const img = new Image();
-    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = shot; });
+    const img = await loadImage(shot);
     const { sx, sy, sw, sh } = cropToPixels(rect, img.width, img.height);
-    const scale = Math.min(1, 1280 / sw); // cap width, keep text readable
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(sw * scale);
-    canvas.height = Math.round(sh * scale);
-    canvas.getContext("2d").drawImage(img, sx, sy, sw, sh,
-      0, 0, canvas.width, canvas.height);
-    return { dataUrl: canvas.toDataURL("image/jpeg", 0.85),
-             width: canvas.width, height: canvas.height, at: rect.at };
+    return { ...imageAttachment(img, sx, sy, sw, sh, "snapshot"), at: rect.at };
   } catch (e) { e.stage = stage; throw e; }
 }
 
-function showSnapshot() {
-  $("snapbox").hidden = !snapshot;
-  if (snapshot) $("snapimg").src = snapshot.dataUrl;
+// Attached images (snapshots + pasted), previewed in order, each removable.
+function showAttachments() {
+  const box = $("attachments");
+  box.replaceChildren(...attachments.map((a, i) => {
+    const label = a.kind === "snapshot" ? "Snapshot" : "Image";
+    const wrap = document.createElement("div");
+    const img = document.createElement("img");
+    img.src = a.dataUrl;
+    img.alt = `${label} preview`;
+    img.style.maxWidth = "100%";
+    const remove = document.createElement("button");
+    remove.textContent = `Remove ${label.toLowerCase()}`;
+    remove.onclick = () => {
+      attachments.splice(i, 1); showAttachments();
+      say(`${label} removed.`);
+    };
+    wrap.append(img, remove);
+    return wrap;
+  }));
 }
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const attachedSay = () => say(
+  `${plural(attachments.length, "image")} attached. ` +
+  "They will save with your next note (or press Save now to save on their own).");
 $("snapshot").onclick = async () => {
-  // captureVisibleTab needs activeTab or <all_urls>; the YouTube host
-  // permission alone is not enough, and activeTab is lost when the tab
-  // navigates after the panel opens. Ask for the optional all-sites
-  // permission here, inside the click gesture; if declined, activeTab
-  // may still cover this tab, so try the capture anyway.
+  // captureVisibleTab needs activeTab or <all_urls> (YouTube host
+  // permission alone is not enough, activeTab dies on navigation), so
+  // ask for the optional permission inside this click; if declined,
+  // activeTab may still cover the tab, so capture is tried anyway.
   const permP = chrome.permissions.request({ origins: ["<all_urls>"] })
     .catch(() => false);
   $("snapshot").disabled = true;
@@ -178,13 +200,13 @@ $("snapshot").onclick = async () => {
     const picked = await captureSnapshot();
     if (picked.cancelled) {
       say(picked.small ? "Selection too small, snapshot cancelled."
-        : "Snapshot cancelled." + (snapshot ? " Previous snapshot kept." : ""));
+        : "Snapshot cancelled." +
+          (attachments.length ? " Attached images kept." : ""));
     } else {
-      snapshot = picked;
-      if (!started && snapshot.at !== null) started = Promise.resolve(snapshot.at);
-      showSnapshot();
-      say("Snapshot attached. It will save with your next note " +
-          "(or press Save now to save it on its own).");
+      attachments.push(picked);
+      if (!started && picked.at !== null) started = Promise.resolve(picked.at);
+      showAttachments();
+      attachedSay();
     }
   } catch (e) {
     say(`Snapshot failed while ${e.stage || "capturing"}: ${e.message}` +
@@ -194,9 +216,31 @@ $("snapshot").onclick = async () => {
   }
   $("snapshot").disabled = false;
 };
-$("snapremove").onclick = () => { snapshot = null; showSnapshot(); say("Snapshot removed."); };
-
-const queuedMsg = () => `${queue.length} note${queue.length === 1 ? "" : "s"} queued. ` +
+// Paste (Ctrl+V) an image into the note box to attach it. Text-only
+// paste is untouched; image+text keeps the text and attaches the image.
+async function attachPastedImage(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await loadImage(url);
+    attachments.push(imageAttachment(img, 0, 0, img.width, img.height, "paste"));
+    showAttachments();
+    attachedSay();
+  } catch { say("That pasted image could not be read. Try copying it again."); }
+  finally { URL.revokeObjectURL(url); }
+}
+$("note").addEventListener("paste", e => {
+  const items = [...(e.clipboardData?.items || [])];
+  const images = items.filter(i => i.kind === "file" && i.type.startsWith("image/"));
+  if (!images.length) return; // plain text paste: leave it alone
+  const hasText = items.some(i => i.kind === "string" && i.type === "text/plain");
+  if (!hasText) e.preventDefault(); // image only: nothing to insert as text
+  if (!started) started = videoTime().catch(() => null);
+  for (const item of images) { // chained so paste order is kept
+    const blob = item.getAsFile();
+    if (blob) pasteChain = pasteChain.then(() => attachPastedImage(blob));
+  }
+});
+const queuedMsg = () => `${plural(queue.length, "note")} queued. ` +
   "Keep editing in Word; they will merge into the document automatically " +
   "once you close it there.";
 const reselectMsg = () => queuedMsg() + ` Word replaced the file, so click ` +
@@ -218,11 +262,8 @@ async function flushQueue(announce) {
   flushing = true;
   try {
     const result = await flushQueueEntries(queue, file.name,
-      (name, lines, batch) => saveNoteToFile(file, lines,
-        { tries: 1, entries: batch, permissionGranted: true }),
+      batch => saveNoteToFile(file, null, { tries: 1, entries: batch }),
       async remaining => { queue = remaining; await persistQueue(); });
-    queue = result.queue;
-    await persistQueue();
     if (result.stale) { showReselect(true); say(reselectMsg()); }
     else if (result.flushed.length) {
       const p = result.flushed[0].placement;
@@ -269,50 +310,53 @@ async function adoptFile(picked) {
   ready();
 }
 
+// Pick a file and adopt it; wrongMsg (if given) rejects a different
+// filename so queued notes can't land in the wrong document.
+async function chooseFile(verb, wrongMsg) {
+  try {
+    const picked = await pickFile();
+    if (wrongMsg && file && picked.name !== file.name) return say(wrongMsg(picked));
+    await adoptFile(picked);
+  } catch (e) { if (e.name !== "AbortError") say(`${verb} the file failed: ${e.message}`); }
+}
+
 $("pick").onclick = async () => {
-  try {
-    // Reconnect the remembered file if Chrome just needs permission again;
-    // otherwise open the picker (also how the file is changed).
-    if (file && await file.queryPermission({ mode: "readwrite" }) !== "granted") {
-      if (await file.requestPermission({ mode: "readwrite" }) === "granted") {
-        showReselect(false); await queueReady; ready();
-      } else {
-        say(`Permission for ${file.name} was not granted. Click ` +
-            '"Choose Word file" again to pick the file.');
-      }
-      return; // the permission prompt used up this click's gesture
+  // Reconnect the remembered file if Chrome just needs permission again;
+  // otherwise open the picker (also how the file is changed).
+  if (file && await file.queryPermission({ mode: "readwrite" }) !== "granted") {
+    if (await file.requestPermission({ mode: "readwrite" }) === "granted") {
+      showReselect(false); await queueReady; ready();
+    } else {
+      say(`Permission for ${file.name} was not granted. Click ` +
+          '"Choose Word file" again to pick the file.');
     }
-    const picked = await pickFile();
-    if (queue.length && file && picked.name !== file.name)
-      return say(`${queue.length} note(s) are queued for ${file.name}. ` +
-                 "Choose that same file so they save into it.");
-    await adoptFile(picked);
-  } catch (e) { if (e.name !== "AbortError") say(`Choosing the file failed: ${e.message}`); }
+    return; // the permission prompt used up this click's gesture
+  }
+  await chooseFile("Choosing", queue.length
+    ? () => `${queue.length} note(s) are queued for ${file.name}. ` +
+            "Choose that same file so they save into it."
+    : null);
 };
 
-$("reselect").onclick = async () => {
-  try {
-    const picked = await pickFile();
-    if (file && picked.name !== file.name)
-      return say(`That was ${picked.name}. Choose ${file.name} so your ` +
-                 "queued note saves into the right document.");
-    await adoptFile(picked);
-  } catch (e) { if (e.name !== "AbortError") say(`Reselecting the file failed: ${e.message}`); }
-};
+$("reselect").onclick = () => chooseFile("Reselecting",
+  picked => `That was ${picked.name}. Choose ${file.name} so your ` +
+            "queued note saves into the right document.");
 
-function clearInput(text) {
+function clearInput(text, savedImages) {
   if (text && $("note").value.startsWith(text))
     $("note").value = $("note").value.slice(text.length);
   started = null;
-  snapshot = null; showSnapshot();
+  // Drop only the images just saved; any attached meanwhile stay.
+  attachments = attachments.filter(a => !savedImages.includes(a));
+  showAttachments();
 }
 
 // Queue durably (input clears only after), reserving the note's spot.
-async function enqueue(lines, text, image) {
+async function enqueue(lines, text, images) {
   const anchor = await captureAnchor(file);
-  queue.push(makeQueueEntry(file.name, lines, anchor, image));
+  queue.push({ name: file.name, lines, anchor: anchor || null, images });
   await persistQueue();
-  clearInput(text);
+  clearInput(text, images);
   return anchor;
 }
 const queuedSay = anchor => say(queuedMsg() + (anchor?.type === "placeholder"
@@ -323,7 +367,7 @@ const queuedSay = anchor => say(queuedMsg() + (anchor?.type === "placeholder"
 
 $("save").onclick = async () => {
   const text = $("note").value;
-  if (!text.trim() && !snapshot) return;
+  if (!text.trim() && !attachments.length) return;
   if (!file) return say("Choose a Word file first.");
   // Ask for file permission first, while this click still counts as a
   // user gesture; after other awaits Chrome may refuse the prompt and
@@ -341,24 +385,26 @@ $("save").onclick = async () => {
     new Promise(r => setTimeout(() => r(null), 2000))]) : null;
   const stamp = s === null ? "no video" : [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
     .map(n => String(n).padStart(2, "0")).join(":");
-  const lines = (text.trim() ? `[${stamp}] ${text}` : `[${stamp}] Snapshot`).split("\n");
-  const image = snapshot;
+  const label = attachments.length > 1 ? `Images (${attachments.length})`
+    : attachments[0]?.kind === "snapshot" ? "Snapshot" : "Pasted image";
+  const lines = (text.trim() ? `[${stamp}] ${text}` : `[${stamp}] ${label}`).split("\n");
+  const images = [...attachments];
   $("save").disabled = true;
   try {
     if (needReselect || queue.some(e => e.name === file.name)) {
-      const anchor = await enqueue(lines, text, image); // keep queue order
+      const anchor = await enqueue(lines, text, images); // keep queue order
       if (needReselect) say(reselectMsg());
       else { queuedSay(anchor); flushQueue(false); }
     } else {
-      await saveNoteToFile(file, lines, { image, permissionGranted: true,
+      await saveNoteToFile(file, lines, { images,
         onWait: () => say("File is busy, retrying…") });
-      clearInput(text);
+      clearInput(text, images);
       say(`Saved to ${file.name}`);
     }
   } catch (e) {
     if (e.name === "FileLockedError" || e.name === "StaleHandleError") {
       try {
-        const anchor = await enqueue(lines, text, image);
+        const anchor = await enqueue(lines, text, images);
         if (e.name === "StaleHandleError") { showReselect(true); say(reselectMsg()); }
         else queuedSay(anchor);
       } catch (q) { say(`Not saved (queueing the note): ${q.message}. It is kept above.`); }

@@ -1,7 +1,5 @@
-// Open the panel from the action click ourselves: with
-// openPanelOnActionClick, Chrome does not grant activeTab, and
-// captureVisibleTab then fails. Handling the click grants activeTab
-// for that tab (until it navigates), which snapshot capture needs.
+// Handle the action click ourselves: openPanelOnActionClick does not
+// grant activeTab, and snapshot capture (captureVisibleTab) needs it.
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
 chrome.action.onClicked.addListener(tab => {
   chrome.sidePanel.open({ windowId: tab.windowId });
