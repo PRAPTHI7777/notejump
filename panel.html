@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; --bg:#f7f9fc; --ink:#172033; --line:#cfd8e8; --accent:#2455d6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151b28; --ink:#e8edf7; --line:#34405a; --accent:#8fb0ff; } }
+  body { margin:0; padding:14px; background:var(--bg); color:var(--ink); font:14px/1.5 "Segoe UI", sans-serif; }
+  h1 { font-size:16px; margin:0 0 10px; }
+  textarea { width:100%; box-sizing:border-box; min-height:70px; padding:8px; font:inherit; background:transparent; color:inherit; border:1px solid var(--line); border-radius:6px; }
+  button { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:transparent; color:inherit; cursor:pointer; }
+  ul { list-style:none; padding:0; }
+  li { display:flex; gap:8px; align-items:start; padding:8px 0; border-bottom:1px solid var(--line); }
+  li span { flex:1; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .time { color:var(--accent); font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+  <h1 id="title">Open a YouTube video</h1>
+  <textarea id="note" placeholder="Write a note, then press Ctrl+Enter"></textarea>
+  <button id="add">Add note</button>
+  <p id="status" role="status"></p>
+  <ul id="list"></ul>
+  <button id="txt">Save as .txt</button>
+  <button id="md">Save as .md</button>
+  <script src="panel.js"></script>
+</body>
+</html>
