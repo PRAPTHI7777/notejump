@@ -28,6 +28,19 @@ $("pick").onclick = async () => {
   }
 };
 
+async function writeNote(lines) {
+  const data = await (await file.getFile()).arrayBuffer(); // latest copy from disk
+  let zip = new JSZip();
+  if (data.byteLength) zip = await JSZip.loadAsync(data);
+  else blankDocx(zip);
+  const xml = await zip.file("word/document.xml").async("string");
+  zip.file("word/document.xml", addParagraphs(xml, lines));
+  const out = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
+  const writer = await file.createWritable();
+  await writer.write(out);
+  await writer.close();
+}
+
 $("save").onclick = async () => {
   const text = $("note").value;
   if (!text.trim()) return;
@@ -38,18 +51,18 @@ $("save").onclick = async () => {
     const s = await started;
     const stamp = s === null ? "no video" : [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
       .map(n => String(n).padStart(2, "0")).join(":");
-    const zip = await JSZip.loadAsync(await file.getFile());
-    const xml = await zip.file("word/document.xml").async("string");
-    zip.file("word/document.xml", addParagraphs(xml, `[${stamp}] ${text}`.split("\n")));
-    const out = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
-    const writer = await file.createWritable();
-    await writer.write(out);
-    await writer.close();
+    const lines = `[${stamp}] ${text}`.split("\n");
+    try {
+      await writeNote(lines);
+    } catch (e) {
+      if (e.name !== "InvalidStateError") throw e;
+      await writeNote(lines); // file changed mid-save: read it again, once
+    }
     $("note").value = $("note").value.slice(text.length);
     started = null;
     say(`Saved to ${file.name}`);
   } catch (e) {
-    say(`Not saved: ${e.message}. Close the file in Word and try again.`);
+    say(`Not saved: ${e.message}. Close it in Word, choose it again, then Save.`);
   }
   $("save").disabled = false;
 };

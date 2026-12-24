@@ -8,3 +8,12 @@ function addParagraphs(xml, lines) {
   if (!end.test(xml)) throw new Error("Unrecognised Word file");
   return xml.replace(end, match => added + match);
 }
+
+// Builds the parts of a blank Word document, used when the chosen file is empty
+function blankDocx(zip) {
+  const x = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const pkg = "http://schemas.openxmlformats.org/package/2006/";
+  zip.file("[Content_Types].xml", `${x}<Types xmlns="${pkg}content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
+  zip.file("_rels/.rels", `${x}<Relationships xmlns="${pkg}relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/document.xml", `${x}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body></w:body></w:document>`);
+}
