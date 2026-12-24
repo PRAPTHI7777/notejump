@@ -3,7 +3,12 @@
 <button id="pick">Choose Word file</button>
 <button id="reselect" hidden>Reselect same file</button>
 <textarea id="note" rows="15" style="width:100%"></textarea>
+<button id="snapshot">Snapshot</button>
 <button id="save">Save</button>
+<div id="snapbox" hidden>
+  <img id="snapimg" alt="Snapshot preview" style="max-width:100%">
+  <button id="snapremove">Remove snapshot</button>
+</div>
 <p id="status"></p>
 <script src="jszip.min.js"></script>
 <script src="docx.js"></script>

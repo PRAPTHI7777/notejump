@@ -1,10 +1,23 @@
 {
-  "manifest_version": 3,
-  "name": "NoteJump",
-  "version": "0.3.4",
-  "permissions": ["sidePanel", "scripting"],
-  "host_permissions": ["https://www.youtube.com/*"],
-  "background": { "service_worker": "background.js" },
-  "side_panel": { "default_path": "panel.html" },
-  "action": {}
+    "action": {},
+    "background": {
+        "service_worker": "background.js"
+    },
+    "host_permissions": [
+        "https://www.youtube.com/*"
+    ],
+    "manifest_version": 3,
+    "name": "NoteJump",
+    "optional_host_permissions": [
+        "<all_urls>"
+    ],
+    "permissions": [
+        "sidePanel",
+        "scripting",
+        "activeTab"
+    ],
+    "side_panel": {
+        "default_path": "panel.html"
+    },
+    "version": "0.4.2"
 }
